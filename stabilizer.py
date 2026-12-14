@@ -71,7 +71,7 @@ class TargetTracker:
             for scale in (1.0, 0.85, 1.18):
                 size = (max(8, round(self.width * scale)),
                         max(8, round(self.height * scale)))
-                resized = cv2.resize(template, size)
+                resized = template if size == template.shape[::-1] else cv2.resize(template, size)
                 if resized.std() >= 5:
                     self.templates.append(resized)
         self.interval = interval
@@ -211,6 +211,8 @@ class TargetTracker:
 
 
 def interpolate_track(frame_count, keyframes):
+    if len(keyframes) == 1:
+        return np.repeat(keyframes[0][1][None, :], frame_count, axis=0)
     indices, centers = zip(*keyframes)
     frames = np.arange(frame_count)
     return np.column_stack([
@@ -266,7 +268,8 @@ def background_motion(previous, current, center, crop, target_center, target):
 
 def render_crop(frame, center, size, output, angle):
     if abs(angle) < 1e-6:
-        return cv2.resize(cut(frame, center, size), output)
+        cropped = cut(frame, center, size)
+        return cropped if size == output else cv2.resize(cropped, output)
     origin = np.array(bounds(center, size, frame.shape[1::-1]))
     source_center = origin + (np.asarray(size) - 1) / 2
     target_center = (np.asarray(output) - 1) / 2
@@ -299,6 +302,8 @@ def read_reference(path, mode):
 
 def export_video(source, destination, box, reference_paths, output, percent, interval,
                  events, cancel, background_weight=0.3):
+    uses_background = background_weight != 0
+    uses_target_path = background_weight != 1
     references = [read_reference(path, cv2.IMREAD_GRAYSCALE) for path in reference_paths]
 
     capture = open_video(source)
@@ -316,17 +321,18 @@ def export_video(source, destination, box, reference_paths, output, percent, int
             raise ValueError("The crop is smaller than the selected target. Increase the crop size or change the output aspect ratio.")
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         tracker = TargetTracker(gray, box, references, interval)
-        keyframes = [(0, tracker.keyframe)]
+        keyframes = [(0, tracker.keyframe)] if uses_target_path else None
         frame_count = 1
         missed_samples = 0
-        blue_path = [tracker.center.copy()]
-        angles = [0.0]
-        if background_weight:
+        if uses_background:
+            blue_path = [tracker.center.copy()]
+            angles = [0.0]
             scale = min(1.0, 640 / max(frame_size))
             motion_size = tuple(max(1, round(n * scale)) for n in frame_size)
             motion_crop = tuple(max(1, round(n * scale)) for n in size)
             motion_target = tuple(max(1, round(n * scale)) for n in box[2:])
-            previous_motion = cv2.resize(gray, motion_size, interpolation=cv2.INTER_AREA)
+            previous_motion = (gray if scale == 1 else
+                               cv2.resize(gray, motion_size, interpolation=cv2.INTER_AREA))
             target_center = tracker.center * scale
             motion_center = target_center.copy()
             motion_angle = 0.0
@@ -337,13 +343,16 @@ def export_video(source, destination, box, reference_paths, output, percent, int
             if not ok:
                 break
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            # Background tracking also needs the target location for its exclusion mask.
             center, _ = tracker.update(gray, frame_count)
             if tracker.keyframe is not None:
-                keyframes.append((frame_count, tracker.keyframe))
+                if keyframes is not None:
+                    keyframes.append((frame_count, tracker.keyframe))
             elif frame_count % interval == 0:
                 missed_samples += 1
-            if background_weight:
-                current_motion = cv2.resize(gray, motion_size, interpolation=cv2.INTER_AREA)
+            if uses_background:
+                current_motion = (gray if scale == 1 else
+                                  cv2.resize(gray, motion_size, interpolation=cv2.INTER_AREA))
                 motion = background_motion(previous_motion, current_motion, motion_center,
                                            motion_crop, target_center, motion_target)
                 if motion is not None:
@@ -362,9 +371,12 @@ def export_video(source, destination, box, reference_paths, output, percent, int
     finally:
         capture.release()
 
-    path = interpolate_track(frame_count, keyframes)
-    if background_weight:
-        path = (1 - background_weight) * path + background_weight * np.asarray(blue_path)
+    if not uses_target_path:
+        path = np.asarray(blue_path)
+    else:
+        path = interpolate_track(frame_count, keyframes)
+        if uses_background:
+            path = (1 - background_weight) * path + background_weight * np.asarray(blue_path)
     destination = Path(destination)
     with tempfile.TemporaryDirectory(prefix="stabilizer-", dir=destination.parent) as temp:
         encoded = Path(temp) / "video.mp4"
@@ -381,7 +393,7 @@ def export_video(source, destination, box, reference_paths, output, percent, int
                 ok, frame = capture.read()
                 if not ok:
                     raise ValueError(f"Could not read frame {index + 1} during export.")
-                angle = angles[index] if background_weight else 0.0
+                angle = angles[index] if uses_background else 0.0
                 result = render_crop(frame, center, size, output, angle)
                 writer.write(result)
                 if time.monotonic() - last_update > 0.2 or index + 1 == len(path):
@@ -505,7 +517,8 @@ class VideoView(QWidget):
 
 
 class App(QWidget):
-    file_dialog_options = QFileDialog.Option.DontUseNativeDialog
+    file_dialog_options = (QFileDialog.Option(0) if os.name == "nt"
+                           else QFileDialog.Option.DontUseNativeDialog)
 
     def __init__(self):
         super().__init__()
@@ -658,6 +671,7 @@ class App(QWidget):
         self.set_busy(False)
 
     def choose_refs(self):
+        # The Windows picker provides Explorer's image thumbnails.
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Select Reference Images of the Same Target", "",
             "Images (*.png *.jpg *.jpeg *.bmp *.webp)", options=self.file_dialog_options)
